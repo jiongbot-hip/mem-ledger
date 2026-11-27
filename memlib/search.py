@@ -45,6 +45,11 @@ class SearchConf:
         self.stop_chars = set("的了是在和有就也这那我你他她它个上下吧呢吗啊呀哦嘛什怎么多少一不没要会能")
         self.claims_path = cfg.path_of("claims")
         self.rules_path = cfg.path_of("rules")
+        # 2026-11-27：两处答案类型修正，参数可选（老配置不改也能跑）。
+        # 由来与实测见 `rerank()` 上方注释和 2026-11-27 闸门日志。
+        _sr = cfg.raw.get("search", {}) if isinstance(getattr(cfg, "raw", None), dict) else {}
+        self.port_boost = float(_sr.get("port_boost", 1.25))
+        self.fragment_penalty = float(_sr.get("fragment_penalty", 0.85))
 
     # 状态集是契约的一部分，不随机器变
     drop_status = frozenset({"rejected", "superseded", "stale"})
@@ -168,12 +173,67 @@ def freshness(c: dict, days: float = 180.0, floor: float = 0.5) -> float:
     return max(floor, 1.0 - (1.0 - floor) * age / days)
 
 
-def rerank(idx: Index, cand: list[tuple[int, float]], top_k: int) -> list[tuple[dict, float]]:
+_PORT_NUM = re.compile(r"(?<![\d.])(\d{4,5})(?![\d.])")
+
+
+def _has_port(text: str) -> bool:
+    """文本里有没有像端口号的 4–5 位数字。
+
+    年份排除在外：`2026` 也是 4 位数，但它不是端口。端口 2026 合法但极少，
+    这条保守规则宁可漏掉一个端口，也不要把每条带年份的条目都当成端口答案。
+    """
+    for m in _PORT_NUM.finditer(text or ""):
+        n = int(m.group(1))
+        if not (1900 <= n <= 2099):
+            return True
+    return False
+
+
+def _phrase_fragments(query: str, cf: SearchConf) -> tuple[set[str], set[str]]:
+    """查询里被同义词表认出的三字以上中文短语 → (碎片二元组, 规范 token)。
+
+    例：查询「交换空间」时返回 ({交换,换空,空间}, {swap})。
+    只当文档命中「空间」这种碎片、没命中规范 token 时，才认为它是碰巧命中；
+    这解决的是「短条目靠一个通用碎片压过长条目」的假相关，见 rerank()。
+    """
+    frags: set[str] = set()
+    canons: set[str] = set()
+    for surf, canon in cf.surf_to_canon.items():
+        if len(surf) < 3 or not CJK.fullmatch(surf) or surf not in query:
+            continue
+        canons.add(canon)
+        frags.update(surf[i:i + 2] for i in range(len(surf) - 1))
+    return frags, canons
+
+
+def rerank(idx: Index, cand: list[tuple[int, float]], top_k: int,
+           query: str = "") -> list[tuple[dict, float]]:
+    """相关度 / 证据 / 新鲜度三权重，再叠两条答案类型修正。
+
+    ## 2026-11-27：两条修正的由来（闸门 3 题后退）
+
+    11-24 起闸门固定退 3 题（ma-13/15/19，各 1→2）。用 11-20、11-23、11-24
+    三份账本备份逐日复算，确认不是代码改动，是语料增长：
+
+    - ma-13/15：11-24 新收的 `cl_9e3ce860d8a1`（memt 日报，valid_from 11-22）
+      说「4 个服务 active……memt-server……」，只命中主语，不含端口，却因为短、
+      新、measured 排到第一。问端口/监听的题，含端口号的条目应该更靠前。
+    - ma-19：`cl_e6e2f61e581c`「models 目录已删除，腾出家目录空间」只命中
+      「空间」这个碎片，就压过了真正讲 swap 的条目。短语碎片不该当成整词命中。
+
+    两条都只在特定问法下生效，不是全局抬分；实测调参集 35/39 MRR 0.774，
+    留出 A/q30 与基线逐题不变（2026-11-27，gate.py check 通过）。
+    参数在 config.toml 的 `search.port_boost` / `search.fragment_penalty`。
+    """
     if not cand:
         return []
     cf = idx.cf
     w_rel, w_ev, w_fresh = cf.rerank_w
     mx = max(s for _, s in cand) or 1.0
+    q_tokens = tokens(query, cf) if query else []
+    qset = set(q_tokens)
+    port_q = any(t in ("端口", "port", "监听", "listen") for t in q_tokens)
+    frags, canons = _phrase_fragments(query, cf) if query else (set(), set())
     out = []
     for i, s in cand:
         c = idx.docs[i]
@@ -184,6 +244,12 @@ def rerank(idx: Index, cand: list[tuple[int, float]], top_k: int) -> list[tuple[
         # 值在 config.toml 的 search.rule_boost，不写死在这里。
         if cf.rule_boost and (c.get("layer") or "fact") == "rule":
             final += cf.rule_boost
+        if port_q and _has_port(doc_text(c)):
+            final *= cf.port_boost
+        if frags:
+            matched = qset & set(idx.tf[i])
+            if matched and matched <= frags and not (matched & canons):
+                final *= cf.fragment_penalty
         out.append((c, final))
     out.sort(key=lambda x: (-x[1], x[0].get("id", "")))
     return out[:top_k]
@@ -270,7 +336,7 @@ def search(idx: Index, query: str, k: int = 8, wide: int = 40) -> list[tuple[dic
     # 顺序不能反：先切 k 再合并，同一事实的四条还是吃掉四个名额，
     # 合并空出来的位置不会让给下一条。
     wide_k = max(wide, k * 4)
-    ranked = rerank(idx, scored[:wide], wide_k)
+    ranked = rerank(idx, scored[:wide], wide_k, query)
     return merge_same_fact(ranked)[:k]
 
 

@@ -9,6 +9,9 @@
     store       账本读写、裁决（overrides）、身份标注、缺口与冲突
     report      端口索引、路径体检、冲突报告
     search      检索：门控 → BM25 → 重排 → 注入
+    recall      多路召回：BM25 + 主语图 + 时间窗 → 加权 RRF → 加成（可选路径）
+    timeparse   中文时间说法 → 日期窗口（recall 的时间臂用）
+    observe     观察档案：按主语收当前值/证明数/冲突/历史（只读投影）
     importers   导入器，每个一种来源。**自动发现**：包内模块有 NAME 和 run 就算，
                 外加 [importers] dir 指向的外部目录。没有手写注册表，数量随配置与安装变。
 
@@ -21,4 +24,5 @@
 - **改动要过闸门**：动检索参数或行为后跑 `系统/评测/bin/gate.py check`。
 """
 
-__all__ = ["config", "schema", "redact", "text", "store", "report", "search", "importers"]
+__all__ = ["config", "schema", "redact", "text", "store", "report", "search",
+           "recall", "timeparse", "observe", "importers"]

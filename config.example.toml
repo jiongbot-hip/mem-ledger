@@ -85,6 +85,15 @@ rerank = [0.65, 0.25, 0.10]
 # 文档里复述它的那一段只是过程记录。没配就是 0。
 rule_boost = 0.0
 
+# 问「端口/监听」时，正文含 4 到 5 位非年份数字的条目乘这个系数。
+# 问法带端口意图时，只提服务名、不含端口的短条目不该排第一。
+# 本机实测 1.25（2026-11-27）；换语料请自己评测，别照抄。
+port_boost = 1.25
+# 查询里三字以上中文短语（如「交换空间」）被同义词表认出时，只命中碎片
+# （如「空间」）而没命中规范 token（swap）的条目乘这个系数。
+# 本机实测 0.85（2026-11-27）；设 1.0 等于关掉。
+fragment_penalty = 0.85
+
 # 新鲜度：线性衰减到 floor，再久不再掉（旧事实不等于错事实）。
 freshness_days  = 180
 freshness_floor = 0.5
@@ -96,6 +105,28 @@ measured  = 0.9
 registry  = 0.7
 extracted = 0.5
 inferred  = 0.3
+
+# ---------- 多路召回（可选路径）----------
+#
+# `mem recall` 用这一段；默认 `mem search` 不读它，行为不变。
+# 缺这一段也能跑，缺省值与下面相同（见 memlib/recall.py 的 WEIGHTS）。
+
+[recall]
+rrf_k = 60            # RRF 的 k，Hindsight 文档取值
+wide  = 60            # 每路先取多少候选再融合
+graph_seeds = 5       # 实体臂从 BM25 头部几条取主语，一跳扩散
+boost_recency  = 0.2  # ±10%
+boost_proof    = 0.1  # ±5%
+boost_temporal = 0.2  # ±10%
+default_budget  = 1000
+chars_per_token = 1.5
+
+[recall.weights]
+# 等权会让实体臂把 BM25 的第一名再抬一次（2026-11-27 调参集 MRR 0.749 → 0.665）。
+# 实体臂只收 BM25 没给出的条目。
+bm25     = 1.0
+entity   = 0.5
+temporal = 0.8
 
 # ---------- 身份与可见性 ----------
 #

@@ -3,7 +3,11 @@
 
     mem build   [--report] [--strict]     重建账本（写路径唯一提交者）
     mem search  <问题> [-k 8] [--as AGENT] 检索（影子实现，只读）
-    mem eval    --out FILE [--qs 题库]      让检索器吐预测，供评测闸门打分
+    mem recall  <问题> [-k 8] [--budget N]  多路召回：BM25+主语图+时间窗，加权 RRF
+    mem observe [主语] [--top N]            观察档案：当前值/证明数/冲突（只读）
+    mem observe --llm [--top N] [--dry-run]  试点：本地模型逐字摘录一页派生观察
+    mem page    <主语> [--out FILE]         把一份观察渲染成 Markdown 常驻页
+    mem eval    --out FILE [--qs 题库] [--mode search|recall]  吐预测供闸门打分
     mem stats                               账本统计
     mem query   <关键词>                     子串查（不是检索，只是翻）
     mem gaps                                三张缺口清单
@@ -14,8 +18,12 @@
     mem reject  <id> --why …                这条主张被判定为错的
     mem stale   <id> --why …                曾经对、现在无法确认
     mem chain   [id] [--strict]             取代链检查 / 查一条链
+    mem forgetting                          遗忘台账：被撤下检索的条目与最近裁决（只读）
+    mem forget  <id或词> [--wide]           硬删前扫描：这个值在哪些副本里还留着（只读）
+    mem review  [--sample N]                抽样复核队列：按风险挑待裁决条目（只读）
     mem propose --claim … [--as AGENT] [--visibility V]
     mem config  [--check]                   看当前配置
+    mem guard   [--update]                  脚本快照：查「覆盖式改写」把文件吃掉
     mem api     [--port 18092] [--tokens FILE]  只读 HTTP API（别的 agent 查账本）
     mem self-test                           全部自检
 
@@ -84,11 +92,127 @@ def cmd_search(a) -> int:
     return 0
 
 
+def cmd_recall(a) -> int:
+    """多路召回（BM25 + 主语图 + 时间窗，RRF 融合）。默认检索路径不变。"""
+    from memlib import recall as _recall
+
+    cf = _search.SearchConf(cfg())
+    docs = _search.load_all(cf, not a.no_rules)
+    if getattr(a, "as_of", ""):
+        day = norm_date(a.as_of)
+        if not day:
+            print(f"--as-of 认不出：{a.as_of!r}（要 YYYY-MM-DD）", file=sys.stderr)
+            return 2
+        docs, st = _search.as_of_filter(docs, day)
+        print(f"截至 {day}：保留 {st['保留']} 条（日期不明 {st['日期不明']}）",
+              file=sys.stderr)
+    idx = _search.Index(docs, cf, a.as_agent)
+    query = " ".join(a.words)
+    rows = _recall.rank(idx, query, a.k, budget=a.budget, cfg=cfg(),
+                        explain=True)
+    if not rows:
+        print("（无结果）")
+        return 0
+    from memlib import timeparse as _time
+    w = _time.parse(query)
+    if w:
+        print(f"时间窗：{_time.describe(w)}", file=sys.stderr)
+    for r in rows:
+        print(f"{r['score']:.4f}  {_recall.describe_arms(r)}")
+        print(f"        {_search.fmt(r['claim'])[:300]}")
+    return 0
+
+
+def _cmd_observe_llm(a, claims) -> int:
+    """`mem observe --llm`：抽取式派生观察，只写派生目录（2026-11-27 试点）。"""
+    from memlib import llmobs as _llmobs
+    from memlib import observe as _observe
+
+    out_dir = (Path(a.out).expanduser() if a.out
+               else cfg().path_of("memory_root") / "系统/derived/observations")
+    if a.subject:
+        d = _observe.dossier(claims, " ".join(a.subject), a.as_agent)
+        items = [d] if d else []
+        if not items:
+            print("（没有这个主语，或该 reader 读不到）")
+            return 0
+    else:
+        items = _observe.dossiers(claims, top=a.top or 5, min_active=a.min_active,
+                                  reader=a.as_agent)
+        if not items:
+            print("（没有活跃条目 ≥%d 的主语）" % a.min_active)
+            return 0
+    ok = 0
+    for d in items:
+        meta = _llmobs.run_one(d, out_dir, dry_run=a.dry_run, claims=claims)
+        tail = f"  -> {meta['path']}" if meta.get("path") else ""
+        print(f"{meta['subject']:<24} {meta['status']:<24} 保留 {meta['kept']:>2}"
+              f" 丢弃 {meta['dropped_total']:>2}{tail}")
+        if a.dry_run and meta.get("preview"):
+            print(meta["preview"])
+        if meta["status"] == "ok":
+            ok += 1
+    print(f"共 {len(items)} 个主语，成功 {ok} 个；"
+          f"产物目录 {out_dir}" + ("（dry-run，未落盘）" if a.dry_run else ""))
+    return 0 if ok else 1
+
+
+def cmd_observe(a) -> int:
+    """按主语列出观察档案（只读）。不传主语则列活跃条目最多的前 N 个。
+
+    `--llm` 是 2026-11-27 的试点：只把档案交给本地模型做抽取式整理（逐字摘录），
+    产物写派生目录，不写账本、不进默认检索；模型不可用或摘录对不上原文就不出页。
+    """
+    from memlib import observe as _observe
+
+    cf = _search.SearchConf(cfg())
+    claims = _search.load_claims(cf)
+    if a.llm:
+        return _cmd_observe_llm(a, claims)
+    if a.subject:
+        d = _observe.dossier(claims, " ".join(a.subject), a.as_agent)
+        if not d:
+            print("（没有这个主语，或该 reader 读不到）")
+            return 0
+        print(_observe.render(d))
+        return 0
+    rows = _observe.dossiers(claims, top=a.top or 20, min_active=a.min_active,
+                             reader=a.as_agent)
+    if not rows:
+        print("（没有活跃条目 ≥%d 的主语）" % a.min_active)
+        return 0
+    for d in rows:
+        print(_observe.summary_line(d))
+    return 0
+
+
+def cmd_page(a) -> int:
+    """一页常驻档案：同一份观察渲染成 Markdown，可落盘给别的 Agent 读。"""
+    from memlib import observe as _observe
+
+    cf = _search.SearchConf(cfg())
+    d = _observe.dossier(_search.load_claims(cf), " ".join(a.subject), a.as_agent)
+    if not d:
+        print("（没有这个主语，或该 reader 读不到）", file=sys.stderr)
+        return 2
+    text = _observe.render(d)
+    if a.out:
+        out = Path(a.out).expanduser()
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text, encoding="utf-8")
+        print(f"写出 {out}（{len(text)} 字节）")
+    else:
+        print(text)
+    return 0
+
+
 def cmd_eval(a) -> int:
+    from memlib import recall as _recall
+
     cf = _search.SearchConf(cfg())
     docs = _search.load_all(cf, not a.no_rules, not a.no_heldout)
     idx = _search.Index(docs, cf, a.as_agent)
-    print(f"索引 {len(idx.docs)} 条", file=sys.stderr)
+    print(f"索引 {len(idx.docs)} 条，模式 {a.mode}", file=sys.stderr)
     qfile = Path(a.qs) if a.qs else Path(cfg().path_of("evaluation")) / "questions.jsonl"
     out = Path(a.out)
     lines = []
@@ -96,7 +220,11 @@ def cmd_eval(a) -> int:
         if not line.strip():
             continue
         q = json.loads(line)
-        res = _search.search(idx, q["question"], a.k)
+        if a.mode == "recall":
+            rows = _recall.rank(idx, q["question"], a.k, cfg=cfg())
+            res = [(r["claim"], r["score"]) for r in rows]
+        else:
+            res = _search.search(idx, q["question"], a.k)
         lines.append(json.dumps({
             "id": q["id"],
             "answers": [{"text": _search.fmt(c), "claim_id": c["id"],
@@ -121,6 +249,105 @@ def cmd_stats(a) -> int:
     print("证据：", dict(Counter(c["evidence"] for c in claims)))
     print("作用域：", dict(Counter(c["scope"] for c in claims)))
     print(f"结构化：{sum(1 for c in claims if c['subject'] and c['predicate'])} 条")
+    return 0
+
+
+def cmd_forgetting(a) -> int:
+    """遗忘台账：账本里被撤下检索的那部分，最近忘了什么、为什么。
+
+    只读。数字来自 claims 现状 + overrides.jsonl 的裁决历史 + proposals + TTL。
+    没有裁决不是错误，可能只是没人复核——所以输出里把「0 条」和
+    「最近没有裁决」都写出来，不粉饰。
+    """
+    from memlib import forget as _forget
+    from memlib import ttl as _ttl
+    claims = _build.read_claims(cfg())
+    overrides = _forget.read_jsonl(cfg().path_of("overrides"))
+    proposals = _forget.read_jsonl(cfg().path_of("proposals"))
+    due = 0
+    tm = cfg().ttl()
+    if tm:
+        d = _ttl.due(claims, tm, derived_prefixes=cfg().ttl_derived_origins())
+        due = len(d.get("已过期") or [])
+    s = _forget.forgetting_summary(claims, overrides, proposals, ttl_due=due, days=a.days)
+    print(f"遗忘台账（检索层不再返回：{' / '.join(_forget.FORGOTTEN)}）")
+    print(f"  账本 {s['total']} 条：" +
+          " / ".join(f"{k} {v}" for k, v in s["forgotten"].items()))
+    pp = f"待处理提案 {s['pending_proposals']} 条"
+    if s.get("pending_records", 0) > s["pending_proposals"]:
+        pp += f"（文件里另有 {s['pending_records'] - s['pending_proposals']} 条 pending 已失效）"
+    print(f"  最近 {s['recent_days']} 天裁决 {len(s['recent'])} 条；"
+          f"{pp}；TTL 到期 {s['ttl_due']} 条")
+    if not s["recent"]:
+        print("  （最近没有裁决。不是错误：可能这段时间没忘东西，也可能没人复核。）")
+    for o in s["recent"][:a.limit]:
+        why = (o.get("basis") or o.get("reason") or "").strip().replace("\n", " ")
+        tgt = o.get("target") or ""
+        by = o.get("by") or ""
+        tail = f" -> {by}" if by else ""
+        print(f"    {str(o.get('at') or '')[:16]:<16} {str(o.get('action')):<10} "
+              f"{tgt}{tail}  {why[:80]}")
+    return 0
+
+
+def cmd_forget(a) -> int:
+    """硬删前的全副本扫描。只读，不删任何东西。
+
+    值只显示掩码：查密钥不能把密钥又打回终端。压缩副本与 VPS 副本单独列为
+    「未扫」，不假装干净。真删要按计划里的五级口径走，每次单独点头。
+    """
+    from memlib import forget as _forget
+    hits = _forget.scan_copies(cfg(), a.term, wide=a.wide)
+    shown = _forget.masked(a.term)
+    print(f"副本扫描：{shown}" + ("（--wide，含会话转录）" if a.wide else ""))
+    if not hits:
+        print("  本机核心副本里没有命中。")
+        print("  注意：这只说明 claims/分片/overrides/proposals/报告/memt facts 没有；"
+              "压缩备份与 VPS 副本不在默认扫描面，加 --wide 看清单。")
+        return 0
+    total = 0
+    for h in hits:
+        if h["hits"] < 0:
+            print(f"  [未扫] {h['path']}  {h.get('note','')}")
+            continue
+        total += h["hits"]
+        ids = ("  ids=" + ",".join(h["ids"][:5])) if h.get("ids") else ""
+        print(f"  {h['hits']:>4} 处  {h['path']}{ids}"
+              + (f"  （{h['note']}）" if h.get("note") else ""))
+    print(f"  合计 {total} 处命中。删除前请按五级口径确认：F4 替换值 / F5 物理删除 + 墓碑。")
+    return 0
+
+
+def cmd_review(a) -> int:
+    """抽样复核队列：按风险挑待裁决条目，附机器可跑的复核命令。只读。
+
+    按风险不按热度：没人问的东西可能是下个月要用的；但端口/路径写错会让人
+    照着做错事，是当下风险。实时派生条目（registry:/systemd:）不进队列，
+    它们每次 build 重读，复核靠 build/probe。
+    """
+    from memlib import forget as _forget
+    claims = _build.read_claims(cfg())
+    rows = _forget.review_sample(claims, n=a.sample)
+    if not rows:
+        print("没有待裁决的结构化条目。")
+        return 0
+    print(f"抽样复核队列（{len(rows)} 条，按风险排序；全部 status=proposed）")
+    for i, r in enumerate(rows, 1):
+        c = r["claim"]
+        print(f"\n{i}. {c['id']}  risk={r['risk']}  {c.get('scope')}  "
+              f"{c.get('subject')} | {c.get('predicate')} = {(c.get('value') or '')[:60]}")
+        print(f"   主张：{(c.get('claim') or '')[:100]}")
+        refs = c.get("source_refs") or []
+        src = ""
+        for x in refs:
+            src = x.get("path") or x.get("session") or x.get("id") or ""
+            if src:
+                break
+        print(f"   出处：{c.get('origin')}" + (f"  {src}" if src else ""))
+        if r["cmd"]:
+            print(f"   复核：{r['cmd']}")
+        print(f"   裁决：mem verify {c['id']} --basis '…'  /  "
+              f"mem stale {c['id']} --why '…'  /  mem reject {c['id']} --why '…'")
     return 0
 
 
@@ -395,12 +622,7 @@ def cmd_probe(a) -> int:
     判定按 `state` 分档（见 `memlib/probe.py` 的表），不是「端口没人就是错」——
     65 个模型里只有十几个常驻，不分档的话每天 40 条红字，等于没有检查。
     """
-    try:
-        from memlib import probe as _probe
-    except ImportError:
-        print("本发行版没有 memlib/probe.py（探活是可选组件，绑死 models.yaml 契约）。",
-              file=sys.stderr)
-        return 2
+    from memlib import probe as _probe
     d = _probe.run(cfg())
     order = ("在线", "配置说常驻但没起", "在跑但配置说没起", "上下文不符",
              "按需/下线（符合配置）")
@@ -739,9 +961,12 @@ def cmd_guard(a) -> int:
 def cmd_self_test(a) -> int:
     """跑全部自检。任何一个不过就返回非 0。
 
-    账本 58 项与检索 23 项在进程内跑（`memlib/selftest.py`），
+    账本与检索两套断言在进程内跑（`memlib/selftest.py`）；
     评测工具的自测仍各自是独立脚本——它们要验的是「另一份数据 + 另一条链路」，
     同进程跑反而会把两边的模块状态搅在一起。
+
+    项数以实际输出为准：配置里没有对应来源的断言会被跳过并打印出来，
+    跳过的项不进分子分母。看到「跳过」不等于看到「通过」。
     """
     import subprocess
     eval_bin = cfg().path_of("evaluation") / "bin"
@@ -769,12 +994,10 @@ def cmd_self_test(a) -> int:
         if _guard.check(cfg()):
             rc = 1
 
-    # 评测工具是独立脚本，各自验另一条链路。发行版不带它们，缺就跳过并打出来。
     for name, args in (("gate.py", ["--selftest"]),
                        ("split-eval.py", ["--selftest"]),
                        ("test-scope-gate.py", []),
-                       ("test-memredact.py", []),
-                       ("test-state-cmds.py", [])):
+                       ("test-memredact.py", [])):
         path = eval_bin / name
         if not path.exists():
             print(f"  跳过（不存在）{path}")
@@ -784,6 +1007,36 @@ def cmd_self_test(a) -> int:
         last = (r.stdout.strip().splitlines() or ["(无输出)"])[-1]
         print(f"  {'✓' if r.returncode == 0 else '✗'} {name:<24} {last}")
         rc = rc or (r.returncode != 0)
+
+    # 备份自测：含一条**必须失败**的负向演练（关键文件缺失不得产出空包）。
+    bk = cfg().path_of("claims").parent.parent / "系统" / "bin" / "test-backup.sh"
+    if bk.exists():
+        r = subprocess.run(["bash", str(bk)], capture_output=True, text=True)
+        last = (r.stdout.strip().splitlines() or ["(无输出)"])[-1]
+        print(f"  {'✓' if r.returncode == 0 else '✗'} {'test-backup.sh':<24} {last}")
+        rc = rc or (r.returncode != 0)
+    else:
+        print(f"  跳过（不存在）{bk}")
+
+    # 遗忘面：台账、副本扫描、抽样复核（只读夹具，不碰真账本）
+    fg = cfg().path_of("claims").parent.parent / "系统" / "bin" / "test-forget.py"
+    if fg.exists():
+        r = subprocess.run([sys.executable, "-I", str(fg)], capture_output=True, text=True)
+        last = (r.stdout.strip().splitlines() or ["(无输出)"])[-1]
+        print(f"  {'✓' if r.returncode == 0 else '✗'} {'test-forget.py':<24} {last}")
+        rc = rc or (r.returncode != 0)
+    else:
+        print(f"  跳过（不存在）{fg}")
+
+    # reject/stale 的端到端：验的是 CLI 入口（必填、退出码、不往只追加日志写垃圾）
+    sc = cfg().path_of("claims").parent.parent / "系统" / "bin" / "test-state-cmds.py"
+    if sc.exists():
+        r = subprocess.run([sys.executable, "-I", str(sc)], capture_output=True, text=True)
+        last = (r.stdout.strip().splitlines() or ["(无输出)"])[-1]
+        print(f"  {'✓' if r.returncode == 0 else '✗'} {'test-state-cmds.py':<24} {last}")
+        rc = rc or (r.returncode != 0)
+    else:
+        print(f"  跳过（不存在）{sc}")
     return 1 if rc else 0
 
 
@@ -792,7 +1045,7 @@ def cmd_self_test(a) -> int:
 def main(argv: list[str]) -> int:
     ap = argparse.ArgumentParser(prog="mem", description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--config", help="另一份 config.toml（默认仓库根的 config.toml）")
+    ap.add_argument("--config", help="另一份 config.toml（默认 系统/config.toml）")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     b = sub.add_parser("build"); b.add_argument("--report", action="store_true")
@@ -805,10 +1058,39 @@ def main(argv: list[str]) -> int:
                    help="按某天（YYYY-MM-DD）的账本状态检索：那天还没成立/已失效的不出现")
     s.add_argument("--no-rules", action="store_true"); s.set_defaults(fn=cmd_search)
 
+    r = sub.add_parser("recall", help="多路召回：BM25 + 主语图 + 时间窗，RRF 融合")
+    r.add_argument("words", nargs="+")
+    r.add_argument("-k", "--k", dest="k", type=int, default=8)
+    r.add_argument("--budget", type=int, default=None,
+                   help="token 预算（估算按 1 token≈1.5 字符）；给了就按预算截断")
+    r.add_argument("--as", dest="as_agent", default="all")
+    r.add_argument("--as-of", dest="as_of", default="")
+    r.add_argument("--no-rules", action="store_true"); r.set_defaults(fn=cmd_recall)
+
+    ob = sub.add_parser("observe", help="观察档案：按主语看当前值/证明数/冲突（只读）")
+    ob.add_argument("subject", nargs="*")
+    # 缺省：普通观察列 20 个主语；--llm 每次要调一次模型，缺省只跑 5 个
+    ob.add_argument("--top", type=int, default=None)
+    ob.add_argument("--min-active", type=int, default=2)
+    ob.add_argument("--llm", action="store_true",
+                    help="试点：让本地模型从条目里逐字摘录一页派生观察，"
+                         "只写 derived/observations，不动账本")
+    ob.add_argument("--out", default="",
+                    help="--llm 的产物目录（缺省 ~/记忆/系统/derived/observations）")
+    ob.add_argument("--dry-run", action="store_true", help="--llm 只打印不落盘")
+    ob.add_argument("--as", dest="as_agent", default="all"); ob.set_defaults(fn=cmd_observe)
+
+    pg = sub.add_parser("page", help="常驻档案：把一个主语渲染成 Markdown")
+    pg.add_argument("subject", nargs="+")
+    pg.add_argument("--out", default="")
+    pg.add_argument("--as", dest="as_agent", default="all"); pg.set_defaults(fn=cmd_page)
+
     e = sub.add_parser("eval"); e.add_argument("--out", required=True)
     e.add_argument("--qs", default="")
     e.add_argument("-k", "--k", dest="k", type=int, default=8)   # 旧的 `--k` 也认
     e.add_argument("--as", dest="as_agent", default="all")
+    e.add_argument("--mode", choices=("search", "recall"), default="search",
+                   help="用哪条检索路径出预测（默认 search，闸门基线不动）")
     e.add_argument("--no-rules", action="store_true")
     e.add_argument("--no-heldout", action="store_true"); e.set_defaults(fn=cmd_eval)
 
@@ -842,6 +1124,22 @@ def main(argv: list[str]) -> int:
     st = sub.add_parser("stale", help="曾经对、现在无法确认（路径没了/版本变了/端口不通）")
     st.add_argument("id"); st.add_argument("--why", required=True)
     st.add_argument("--as", dest="as_agent", default=""); st.set_defaults(fn=cmd_stale)
+
+    fg = sub.add_parser("forgetting",
+                        help="遗忘台账：被撤下检索的条目与最近裁决（只读）")
+    fg.add_argument("--days", type=int, default=30)
+    fg.add_argument("--limit", type=int, default=20)
+    fg.set_defaults(fn=cmd_forgetting)
+
+    fo = sub.add_parser("forget",
+                        help="硬删前扫描：这个值在哪些副本里还留着（只读，不删）")
+    fo.add_argument("term", help="claim id（cl_…/rule_…）或一个词")
+    fo.add_argument("--wide", action="store_true", help="加扫会话转录与压缩副本清单")
+    fo.set_defaults(fn=cmd_forget)
+
+    rv = sub.add_parser("review", help="抽样复核队列：按风险挑待裁决条目（只读）")
+    rv.add_argument("--sample", type=int, default=10)
+    rv.set_defaults(fn=cmd_review)
 
     pr = sub.add_parser("propose"); pr.add_argument("--claim", required=True)
     pr.add_argument("--scope", default="global"); pr.add_argument("--subject")

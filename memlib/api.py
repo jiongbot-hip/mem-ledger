@@ -221,6 +221,12 @@ def make_handler(ledger: Ledger, tokens: dict[str, str], tokens_path: str):
                                         "docs": len(ledger.index(agent).docs)})
             if path == "/search":
                 return self._search(q, agent)
+            if path == "/recall":
+                return self._recall(q, agent)
+            if path == "/observations":
+                return self._observations(q, agent)
+            if path == "/page":
+                return self._page(q, agent)
             if path == "/rules":
                 return self._rules(q, agent)
             if path.startswith("/claim/"):
@@ -230,7 +236,8 @@ def make_handler(ledger: Ledger, tokens: dict[str, str], tokens_path: str):
             if path == "/report/today":
                 return self._report(agent)
             return self._err(404, f"没有这个路径：{path}",
-                             hint="可用：/health /search /rules /claim/<id> /stats /report/today")
+                             hint="可用：/health /search /recall /observations /page "
+                                  "/rules /claim/<id> /stats /report/today")
 
         def do_POST(self):
             self._readonly()
@@ -279,6 +286,87 @@ def make_handler(ledger: Ledger, tokens: dict[str, str], tokens_path: str):
                     out["as_of"]["note"] = ("日期不明 = 没有 valid_from 也没状态变更时间，"
                                             "没法判断那天成不成立，按保留处理——别当成证据")
             return self._send(200, out)
+
+        def _recall(self, q, agent):
+            """多路召回（2026-11-27）。与 `/search` 共用索引，排序路径不同。
+
+            `budget` 给了就按 token 预算截断（估算 1 token≈1.5 字符），
+            不给就按 `k` 条。两个都给时预算优先、k 作废——预算本来就是
+            「装得下多少算多少」，再按条数切一次会让它名不副实。
+            """
+            from . import recall as _recall
+
+            words = (q.get("q") or [""])[0].strip()
+            if not words:
+                return self._err(400, "缺少 q")
+            try:
+                k = max(1, min(int((q.get("k") or ["8"])[0]), 50))
+                budget = (max(50, min(int(q["budget"][0]), 20000))
+                          if q.get("budget") else None)
+            except ValueError:
+                return self._err(400, "k / budget 要是整数")
+            idx = ledger.index(agent)
+            day = ""
+            if q.get("as_of"):
+                day = _norm_date(q["as_of"][0]) or ""
+                if not day:
+                    return self._err(400, "as_of 要 YYYY-MM-DD")
+            asof = None
+            if day:
+                docs, st = _search.as_of_filter(idx.docs, day)
+                asof = {"day": day, **st}
+                idx = _search.Index(docs, ledger.cf, agent)
+            rows = _recall.rank(idx, words, k, budget=budget, cfg=ledger.cfg)
+            out = {
+                "query": words, "reader": agent, "k": k,
+                "mode": "recall", "docs": len(idx.docs),
+                "results": [{
+                    "score": round(r["score"], 6), "rrf": round(r["rrf"], 6),
+                    "arms": r["arms"], "proof": r["proof"],
+                    "boosts": {k2: round(v, 4) for k2, v in r["boosts"].items()},
+                    "claim": r["claim"],
+                } for r in rows],
+            }
+            if budget:
+                out["budget"] = budget
+                out["budget_note"] = "按 1 token≈1.5 字符估算后截断，不是真实 tokenizer 计数"
+            if asof:
+                out["as_of"] = asof
+            return self._send(200, out)
+
+        def _observations(self, q, agent):
+            """按主语列观察档案。只读投影，不写账本。"""
+            from . import observe as _observe
+
+            claims = _search.load_claims(ledger.cf)
+            subject = (q.get("subject") or [""])[0].strip()
+            if subject:
+                d = _observe.dossier(claims, subject, agent)
+                if not d:
+                    return self._err(404, "没有这个主语，或当前 reader 读不到")
+                return self._send(200, {"reader": agent, "observation": d})
+            try:
+                top = max(1, min(int((q.get("top") or ["20"])[0]), 100))
+                min_active = max(1, int((q.get("min_active") or ["2"])[0]))
+            except ValueError:
+                return self._err(400, "top / min_active 要是整数")
+            rows = _observe.dossiers(claims, top=top, min_active=min_active, reader=agent)
+            return self._send(200, {"reader": agent, "count": len(rows),
+                                    "observations": rows})
+
+        def _page(self, q, agent):
+            """一个主语的常驻档案，Markdown。`format=json` 则返回结构体。"""
+            from . import observe as _observe
+
+            subject = (q.get("subject") or [""])[0].strip()
+            if not subject:
+                return self._err(400, "缺少 subject")
+            d = _observe.dossier(_search.load_claims(ledger.cf), subject, agent)
+            if not d:
+                return self._err(404, "没有这个主语，或当前 reader 读不到")
+            if (q.get("format") or [""])[0] == "json":
+                return self._send(200, {"reader": agent, "observation": d})
+            return self._text(200, _observe.render(d))
 
         def _rules(self, q, agent):
             """列规矩（指令层）。2026-11-16 新增。
