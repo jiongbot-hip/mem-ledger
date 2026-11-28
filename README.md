@@ -1,5 +1,7 @@
 # mem-ledger
 
+中文 | [English](README.en.md)
+
 一份只增不删的主张账本。把散在文档、笔记、各个 AI 框架里的记忆，归一成可检索、
 可追溯、可裁决的 JSONL。
 
