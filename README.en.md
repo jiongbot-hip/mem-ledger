@@ -108,6 +108,7 @@ mem supersede <old> --by <new> --reason ...  this claim is replaced by a newer o
 mem reject  <id> --why ...             this claim itself is wrong
 mem stale   <id> --why ...             was true; can no longer be confirmed
 mem chain   [id]                       check supersede chains, or inspect one chain
+mem show    <id>                       one claim with its evidence span (path:line + excerpt)
 mem propose --claim ...                write a claim awaiting adjudication
 mem ttl                                report which claims are due for review, by predicate type
 mem dream                              propose integrations from conflicts (never applied automatically)

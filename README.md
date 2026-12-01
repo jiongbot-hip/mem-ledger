@@ -93,6 +93,7 @@ mem supersede <旧> --by <新> --reason … 这条被新的取代了
 mem reject  <id> --why …               这条主张本身是错的
 mem stale   <id> --why …               曾经对、现在没法确认
 mem chain   [id]                       取代链检查，或查一条链
+mem show    <id>                       一条主张的全貌与证据跨度（path:line 加原文几行）
 mem propose --claim …                  写一条待裁决的主张
 mem ttl                                按谓词类型报告哪些该复核了
 mem dream                              从冲突里生成整合提案（不自动应用）

@@ -50,6 +50,11 @@ class SearchConf:
         _sr = cfg.raw.get("search", {}) if isinstance(getattr(cfg, "raw", None), dict) else {}
         self.port_boost = float(_sr.get("port_boost", 1.25))
         self.fragment_penalty = float(_sr.get("fragment_penalty", 0.85))
+        # 2026-12-01：叙述型（无主语无谓语，且不是规矩层）乘一个小于 1 的系数。
+        # 依据：67 题实测，非命中的 top5 共 256 条，其中 231 条（90%）是叙述型；
+        # 排第一的 cl_09b3c78b5e71 一次占了 9 个题目的 top5 名额。
+        # 默认 1.0（等于不改），只有 config.toml 显式写了才生效。
+        self.narrative_penalty = float(_sr.get("narrative_penalty", 1.0))
 
     # 状态集是契约的一部分，不随机器变
     drop_status = frozenset({"rejected", "superseded", "stale"})
@@ -244,6 +249,11 @@ def rerank(idx: Index, cand: list[tuple[int, float]], top_k: int,
         # 值在 config.toml 的 search.rule_boost，不写死在这里。
         if cf.rule_boost and (c.get("layer") or "fact") == "rule":
             final += cf.rule_boost
+        # 叙述型降权：规矩层不动（它是权威版本），只压「没有主语也没有谓词」的整段文字。
+        # 这类条目靠通用词命中，回答不了「某东西在哪个端口」这种问法。
+        if (cf.narrative_penalty != 1.0 and (c.get("layer") or "fact") != "rule"
+                and not (c.get("subject") or c.get("predicate"))):
+            final *= cf.narrative_penalty
         if port_q and _has_port(doc_text(c)):
             final *= cf.port_boost
         if frags:

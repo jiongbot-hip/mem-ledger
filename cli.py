@@ -720,6 +720,67 @@ def cmd_chain(a) -> int:
     return (1 if bad else 0) if a.strict else 0
 
 
+def _ref_excerpt(ref: dict, width: int = 3) -> str:
+    """按 source_ref 的行号从原文件取几行做旁证。读不到就如实说。"""
+    p = ref.get("path") or ""
+    if not p:
+        return ""
+    path = Path(str(p)).expanduser()
+    if not path.is_file():
+        return "（原文件不在了，跨度留着但读不到）"
+    ln = ref.get("line")
+    rng = ref.get("lines")
+    a = ln or (rng[0] if isinstance(rng, list) and rng else None)
+    if not a:
+        return ""
+    try:
+        lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return "（原文件读不了）"
+    out = []
+    for i in range(a, min(a + width, len(lines) + 1)):
+        out.append(f"    {i:>5} | {lines[i - 1][:200]}")
+    return "\n".join(out)
+
+
+def cmd_show(a) -> int:
+    """看一条主张的全貌与证据跨度（只读）。
+
+    证据跨度就是 `source_refs` 里的 `path` + `line` / `lines`：前者指文件，
+    后者指行。给了行号就顺手从原文件取几行出来，当场能核对；读不到只说读不到，
+    不假装跨度不存在。行号缺省说明这个来源导入时没记跨度（老条目或命令类来源）。
+    """
+    claims = _build.read_claims(cfg())
+    c = next((x for x in claims if x.get("id") == a.id), None)
+    if not c:
+        print(f"账本里没有 {a.id}（id 写错，或已被 shard 挪走）", file=sys.stderr)
+        return 1
+    print(f"{c['id']}  [{c.get('status')}]  evidence={c.get('evidence')}  "
+          f"confidence={c.get('confidence')}")
+    if c.get("subject") or c.get("predicate"):
+        print(f"  {c.get('subject')} | {c.get('predicate')} = {c.get('value')}")
+    print(f"  主张：{(c.get('claim') or '')[:240]}")
+    print(f"  来源：{c.get('origin')}  出处：{c.get('origin_ref')}")
+    if c.get("valid_from") or c.get("revalidate_after"):
+        print(f"  生效：{c.get('valid_from') or '未记'}  复核到期：{c.get('revalidate_after') or '—'}")
+    if c.get("note"):
+        print(f"  备注：{c.get('note')[:160]}")
+    refs = c.get("source_refs") or []
+    if not refs:
+        print("  证据：无 source_refs（推断条目，无可回溯出处）")
+    else:
+        print("  证据跨度：")
+        for i, ref in enumerate(refs, 1):
+            head = " ".join(f"{k}={ref[k]}" for k in
+                            ("kind", "path", "id", "heading", "lines", "line", "session")
+                            if ref.get(k) not in (None, "", []))
+            print(f"   {i}. {head or ref}")
+            ex = _ref_excerpt(ref)
+            if ex:
+                print(ex)
+    return 0
+
+
 def cmd_report(a) -> int:
     claims = _build.read_claims(cfg())
     if not claims:
@@ -1176,6 +1237,10 @@ def main(argv: list[str]) -> int:
     ch.add_argument("id", nargs="?", default="")
     ch.add_argument("--strict", action="store_true", help="有问题就返回非 0（默认只报告）")
     ch.set_defaults(fn=cmd_chain)
+
+    sw = sub.add_parser("show", help="看一条主张的全部字段与证据跨度（只读）")
+    sw.add_argument("id")
+    sw.set_defaults(fn=cmd_show)
 
     gd = sub.add_parser("guard", help="脚本快照（覆盖式改写防护）")
     gd.add_argument("--update", action="store_true", help="确认无误后刷新基线")

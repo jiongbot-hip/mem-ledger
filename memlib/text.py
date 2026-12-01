@@ -206,6 +206,21 @@ def norm_value(pred: str, value: str) -> str:
     return _norm(v)
 
 
+def line_of(hay: str, needle: str, base: int = 1) -> int | None:
+    """某段文字在原文里的行号（1-based）。找不到返回 None。
+
+    2026-12-01：给 `source_refs` 补证据跨度用。只做「第一次出现」定位，
+    重复出现的同句以首次为准——目标是能跳过去看，不是做全文匹配。
+    `base` 是 `hay` 第一行在原文件里的行号（正文从 frontmatter 之后开始时用）。
+    """
+    if not needle:
+        return None
+    i = hay.find(needle)
+    if i < 0:
+        return None
+    return base + hay.count("\n", 0, i)
+
+
 def derive(text: str) -> list[tuple[str, str, str]]:
     """从一句话里抽 (subject, predicate, value)。规则保守，只收四类。
 

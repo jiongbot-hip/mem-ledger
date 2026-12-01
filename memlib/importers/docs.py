@@ -21,7 +21,7 @@ import re
 from pathlib import Path
 
 from ..schema import make_claim as _mk, mtime_date
-from ..text import derive
+from ..text import derive, line_of
 
 NAME = "docs"
 
@@ -58,35 +58,49 @@ def _doc_paths(cfg) -> list[Path]:
     return out
 
 
-def _chunk(text: str, limit: int) -> list[tuple[str, str]]:
-    """按 Markdown 标题切段，超长的再按行累积。返回 (小标题, 正文)。"""
-    blocks: list[tuple[str, str]] = []
-    head, buf = "", []
-    for ln in text.splitlines():
+def _chunk(text: str, limit: int) -> list[tuple[str, str, int, int]]:
+    """按 Markdown 标题切段，超长的再按行累积。返回 (小标题, 正文, 起行, 止行)。
+
+    2026-12-01：带上行号，写进 `source_refs.lines` 作为证据跨度。
+    行号 1-based、含首尾、指向原文件；跨度里可能带空行，但不会把别段正文包进来。
+    """
+    lines = text.splitlines()
+    blocks: list[tuple[str, int, int]] = []
+    head, buf, start = "", [], 0
+    for i, ln in enumerate(lines, 1):
         if re.match(r"^#{1,4}\s", ln):
             if any(x.strip() for x in buf):
-                blocks.append((head, "\n".join(buf).strip()))
-            head, buf = ln.strip("# ").strip(), []
+                blocks.append((head, start, i - 1))
+            head, buf, start = ln.strip("# ").strip(), [], 0
         else:
+            if not buf:
+                start = i
             buf.append(ln)
     if any(x.strip() for x in buf):
-        blocks.append((head, "\n".join(buf).strip()))
+        blocks.append((head, start, len(lines)))
 
-    out: list[tuple[str, str]] = []
-    for h, body in blocks:
+    out: list[tuple[str, str, int, int]] = []
+    for h, a, b in blocks:
+        body = "\n".join(lines[a - 1:b]).strip()
+        if not body:
+            continue
         if len(body) <= limit:
-            out.append((h, body))
+            out.append((h, body, a, b))
             continue
         # 超长时按行累积：表格的每一行就是一条独立事实，不该和别的行粘在一起
-        cur = ""
-        for ln in body.splitlines():
-            if cur and len(cur) + len(ln) + 1 > limit:
-                out.append((h, cur.strip()))
-                cur = ""
-            cur += ln + "\n"
-        if cur.strip():
-            out.append((h, cur.strip()))
-    return [(h, b) for h, b in out if len(b) >= 12]
+        cur: list[str] = []
+        s = a
+        for i in range(a, b + 1):
+            ln = lines[i - 1]
+            # 阈值照旧版算：旧版 cur 末尾带一个换行，len(cur) 比 join 结果多 1。
+            # 差这一个字符会让恰好压线的段落在不同版本间换切分点，claim id 跟着变。
+            if cur and len("\n".join(cur)) + 1 + len(ln) + 1 > limit:
+                out.append((h, "\n".join(cur).strip(), s, i - 1))
+                cur, s = [], i
+            cur.append(ln)
+        if cur:
+            out.append((h, "\n".join(cur).strip(), s, b))
+    return [(h, body, a, b) for h, body, a, b in out if len(body) >= 12]
 
 
 def run(cfg) -> tuple[list[dict], dict]:
@@ -99,9 +113,10 @@ def run(cfg) -> tuple[list[dict], dict]:
         except OSError:
             continue
         rel = str(p).replace(home + "/", "~/")
-        for i, (head, body) in enumerate(_chunk(text, limit), 1):
+        for i, (head, body, a, b) in enumerate(_chunk(text, limit), 1):
             stat["total"] += 1
-            ref = {"kind": "doc", "path": rel, "heading": head[:80], "part": i}
+            ref = {"kind": "doc", "path": rel, "heading": head[:80], "part": i,
+                   "lines": [a, b]}
             out.append(_mk(
                 scope="global", subject="", predicate="", value=body[:900],
                 claim=body[:900], status="proposed", evidence="extracted",
@@ -114,12 +129,16 @@ def run(cfg) -> tuple[list[dict], dict]:
             # 段落里可机械核对的路径/端口/版本/ctx 也单独成条，参与互证与路径复核
             fdate = mtime_date(p)   # 散文没有作者日期，只有文件 mtime（见 mtime_date 的说明）
             for ds, dp, dv in derive(body):
+                fref = dict(ref, date_basis="mtime")
+                fl = line_of(body, dv, base=a)
+                if fl:                     # 值在正文里的行号（找不到就不写）
+                    fref["line"] = fl
                 out.append(_mk(
                     scope="global", subject=ds, predicate=dp, value=dv,
                     claim=body[:200], status="proposed", evidence="extracted",
                     confidence=0.6, owner="docs", origin=f"docs-rule:{dp}",
                     origin_ref=f"{rel}#{i}",
-                    source_refs=[dict(ref, date_basis="mtime")],
+                    source_refs=[fref],
                     valid_from=fdate,
                     note="规则抽取（非人工确认）",
                 ))
